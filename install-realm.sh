@@ -183,7 +183,10 @@ PY
 restart_schedule() {
   installed || return
   local choice hour
-  echo '1) 设置每天定时重启  2) 取消定时重启  0) 返回'
+  printf '\n%s  定时重启%s\n' "$accent" "$reset"
+  menu_item 1 '设置每日重启时间'
+  menu_item 2 '取消定时重启'
+  menu_item 0 '返回主菜单'
   read -r -p '请选择: ' choice || return
   case $choice in
     1)
@@ -257,14 +260,62 @@ uninstall() {
   echo '已卸载。'
 }
 
+menu_item() {
+  printf '  %s[%2s]%s  %s\n' "${3:-$accent}" "$1" "$reset" "$2"
+}
+
+show_menu() {
+  local state='未安装' color=$muted boot='关闭'
+  if [[ -x $BIN && -f $UNIT && -f $CONFIG ]]; then
+    state='已停止'
+    color=$warn
+    if systemctl is-active --quiet realm-manager; then
+      state='运行中'
+      color=$ok
+    elif systemctl is-failed --quiet realm-manager; then
+      state='启动失败'
+      color=$danger
+    fi
+    if systemctl is-enabled --quiet realm-manager; then boot='开启'; fi
+  elif [[ -e $BIN || -e $UNIT || -e $CONFIG ]]; then
+    state='安装不完整'
+    color=$warn
+  fi
+  if [[ -t 0 && -t 1 && ${TERM:-dumb} != dumb ]]; then
+    printf '\033[2J\033[H'
+  fi
+  printf '%s  Realm  /  Debian 转发管理%s\n' "$accent" "$reset"
+  printf '  服务  %s%s%s    自启  %s\n' "$color" "$state" "$reset" "$boot"
+  printf '%s  ──────────────────────────────%s\n' "$muted" "$reset"
+  printf '%s  安装与规则%s\n' "$accent" "$reset"
+  menu_item 1 '安装最新稳定版'
+  menu_item 2 '添加转发规则'
+  menu_item 3 '查看转发规则'
+  menu_item 4 '删除转发规则'
+  printf '\n%s  服务管理%s\n' "$accent" "$reset"
+  menu_item 5 '启动并开启自启'
+  menu_item 6 '停止服务'
+  menu_item 7 '重启服务'
+  menu_item 8 '查看服务状态'
+  printf '\n%s  维护与诊断%s\n' "$accent" "$reset"
+  menu_item 9 '卸载 Realm' "$danger"
+  menu_item 10 '定时重启'
+  menu_item 11 '查看运行日志'
+  printf '%s  ──────────────────────────────%s\n' "$muted" "$reset"
+  menu_item 0 '退出'
+}
+
+accent='' muted='' ok='' warn='' danger='' reset=''
 main() {
   check_environment || return 1
+  local choice
+  if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR:-} ]]; then
+    accent=$'\033[1;36m' muted=$'\033[90m' ok=$'\033[1;32m'
+    warn=$'\033[33m' danger=$'\033[1;31m' reset=$'\033[0m'
+  fi
   while :; do
-    printf '\n========== Realm 转发管理（Debian）==========\n'
-    if [[ -x $BIN ]]; then printf '安装状态：已安装\n'; else printf '安装状态：未安装\n'; fi
-    if systemctl is-active --quiet realm-manager; then printf '服务状态：运行中\n'; else printf '服务状态：未运行\n'; fi
-    printf '\n1) 安装最新稳定版   2) 添加规则   3) 查看规则   4) 删除规则\n5) 启动并开机自启   6) 停止服务   7) 重启服务   8) 服务状态\n9) 卸载 Realm      10) 定时重启  11) 查看日志   0) 退出\n'
-    read -r -p '请选择: ' choice || break
+    show_menu
+    read -r -p '  请输入编号 › ' choice || break
     case $choice in
       1) install_realm;; 2) add_rule;; 3) list_rules;; 4) delete_rule;;
       5) start_service;;
@@ -275,6 +326,9 @@ main() {
       11) journalctl -u realm-manager -n 80 --no-pager || true;;
       0) break;; *) echo '无效选项。';;
     esac
+    if [[ -t 0 && -t 1 ]]; then
+      read -r -p '  按回车返回主菜单…' _ || break
+    fi
   done
 }
 main "$@"
