@@ -2,7 +2,7 @@
 # Debian 12 / 13 主机管理
 set -uo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-SSH_CONF=/etc/ssh/sshd_config.d/00-debian-tools.conf
+# Debian tools shortcut: j
 MARK='# Managed by debian-tools'
 SWAP_DIR=/var/lib/debian-tools
 FSTAB=/etc/fstab
@@ -33,78 +33,89 @@ listening() {
     ss -H -ltn "sport = :$1" | grep . >/dev/null
 }
 
-# 配置修改和服务重载均成功后才保留新文件。
-apply_ports() (
-    local tmp port existed=0 committed=0
-    tmp=$(mktemp -d /etc/ssh/.debian-tools.XXXXXX) || exit 1
-    if [[ -e $SSH_CONF ]]; then
-        cp -p "$SSH_CONF" "$tmp/old" || exit 1
-        existed=1
+install_shortcut() (
+    local target=/usr/local/bin/j src=$0 tmp
+    [[ $src -ef $target ]] && return 0
+    if [[ -L $target || -e $target ]] && ! { [[ -f $target && ! -L $target ]] && grep -Fxq '# Debian tools shortcut: j' "$target"; }; then
+        error '已有其他程序占用 /usr/local/bin/j，未覆盖。'; exit 1
     fi
+    [[ -f $src ]] || { error '请下载脚本后运行以安装 j。'; exit 1; }
+    mkdir -p /usr/local/bin || exit 1
+    tmp=$(mktemp /usr/local/bin/.debian-tools.XXXXXX) || exit 1
+    trap 'rm -f "$tmp"' EXIT
+    install -m 755 -o root -g root "$src" "$tmp" && mv -fT "$tmp" "$target" || exit 1
+    echo '已安装快捷命令 j。'
+)
+
+# 只统计主 SSH 服务的监听端口，不把会话转发端口算进去。
+ssh_listeners() {
+    local pid
+    pid=$(systemctl show ssh.service -p MainPID --value) || return 1
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+    ss -H -ltnp | awk -v id="pid=$pid," 'index($0,id){sub(/^.*:/,"",$4);print $4}' | sort -nu
+}
+
+apply_ports() (
+    local port=$1 root=/etc/ssh tmp f config committed=0 i
+    local -a files=() saved=()
+    shopt -s nullglob
+    for f in "$root/sshd_config" "$root"/sshd_config.d/*.conf; do
+        [[ -f $f && ! -L $f ]] || { error "无法安全修改 $f"; exit 1; }
+        if [[ $f == "$root/sshd_config" ]] || grep -Eiq '^[[:space:]]*(port|listenaddress)[[:space:]=]' "$f"; then
+            files+=("$f")
+        fi
+    done
+    tmp=$(mktemp -d /var/backups/debian-ssh.XXXXXX) || exit 1
+    echo "SSH 原配置备份：$tmp"
     rollback_ports() {
         if (( ! committed )); then
-            if (( existed )); then
-                mv -f "$tmp/old" "$SSH_CONF" || { echo "请从 $tmp/old 恢复 SSH 配置" >&2; return 1; }
-            else
-                rm -f "$SSH_CONF"
-            fi
-            sshd -t && systemctl reload ssh.service || echo '请立即检查 SSH 服务，保持当前连接。' >&2
-            echo '已尝试恢复原 SSH 设置。' >&2
+            for f in "${saved[@]}"; do
+                cp -p "$tmp$f" "$f" || echo "恢复失败：$f" >&2
+            done
+            sshd -t && systemctl reload ssh.service || echo '请保持当前连接并检查备份。' >&2
+            echo '端口切换失败，已尝试恢复原配置。' >&2
         fi
-        rm -f "$tmp/old" "$tmp/new"
-        rmdir "$tmp"
     }
     trap rollback_ports EXIT
     trap 'exit 1' INT TERM HUP
-    { echo "$MARK"; printf 'Port %s\n' "$@"; } > "$tmp/new" || exit 1
-    mv -f "$tmp/new" "$SSH_CONF" || exit 1
+    for f in "${files[@]}"; do
+        cp -p --parents "$f" "$tmp" || exit 1
+        saved+=("$f")
+        # 保留监听地址和注释，仅修改明确指定的 IPv4、主机名或带括号 IPv6 端口。
+        sed -Ei '/^[[:space:]]*Port[[:space:]=]/Id
+            s/^([[:space:]]*ListenAddress[[:space:]=]+(\[[^]]+\]|[^:[:space:]]+)):[0-9]+([[:space:]]|$)/\1:'"$port"'\3/I' "$f" || exit 1
+    done
+    sed -i "1iPort $port" "$root/sshd_config" || exit 1
     sshd -t || exit 1
-    for port in "$@"; do
-        sshd -T | grep -Fx "port $port" >/dev/null || { error 'SSH 未加载端口配置，请检查 Include。'; exit 1; }
-    done
+    config=$(sshd -T) || exit 1
+    [[ $(awk '$1=="port"{print $2}' <<< "$config" | sort -nu) == "$port" ]] || { error '其他 Include 文件仍定义了旧端口。'; exit 1; }
+    awk -v p="$port" '$1=="listenaddress"{sub(/^.*:/,"",$2);if($2!=p)exit 1}' <<< "$config" || exit 1
     systemctl reload ssh.service || exit 1
-    sleep 1
-    for port in "$@"; do
-        ss -H -ltnp "sport = :$port" | grep -F '"sshd"' >/dev/null || { error "未检测到 sshd 监听 $port"; exit 1; }
+    for i in {1..10}; do
+        sleep 0.5
+        if [[ $(ssh_listeners) == "$port" ]]; then committed=1; exit 0; fi
     done
-    committed=1
+    error '实际监听端口未符合预期。'
 )
 
 change_ssh() {
-    local port current old
-    local -a ports=()
+    local port current
     command -v sshd >/dev/null && command -v ss >/dev/null || { error '请安装 openssh-server 和 iproute2。'; return; }
     if systemctl is-active --quiet ssh.socket || systemctl is-enabled --quiet ssh.socket 2>/dev/null; then
         error '检测到 ssh.socket 接管端口，请先确认套接字配置。'; return
     fi
     systemctl is-active --quiet ssh.service && sshd -t || { error 'SSH 服务未运行或原配置有误。'; return; }
-    if [[ -L $SSH_CONF || ( -e $SSH_CONF && $(head -n1 "$SSH_CONF") != "$MARK" ) ]]; then
-        error "已有非本工具管理的文件 $SSH_CONF"; return
-    fi
-    current=$(sshd -T | awk '$1=="port"{print $2}' | sort -nu) || return 1
-    [[ -n $current ]] || { error '无法读取 SSH 端口。'; return; }
-    mapfile -t ports <<< "$current"
-    echo "当前配置端口：${ports[*]}"
-    read -r -p '新 SSH 端口（1–65535，回车取消）：' port || return 1
+    current=$(ssh_listeners) || return 1
+    [[ -n $current ]] || { error '未检测到主 SSH 服务的监听端口。'; return; }
+    echo "当前监听端口：$(xargs <<< "$current")"
+    read -r -p '只保留哪个 SSH 端口（1–65535，回车取消）：' port || return 1
     [[ -n $port ]] || return 0
     number "$port" 65535 || { error '请输入有效端口，不要加前导零。'; return; }
-    for old in "${ports[@]}"; do
-        if [[ $port == "$old" ]]; then
-            if (( ${#ports[@]} == 1 )); then echo '端口未改变。'; return 0; fi
-            echo '将移除本工具配置的其他端口。其他 SSH 文件显式指定的端口仍会保留。'
-            confirm "已通过另一个终端成功登录 $port，确认仅保留此端口？" || return 0
-            apply_ports "$port" || return 1
-            echo '当前生效的端口配置：'
-            sshd -T | grep '^port '
-            return
-        fi
-    done
-    if listening "$port"; then error '端口已被占用。'; return; fi
-    echo "先在防火墙和云安全组放行 TCP $port，保持当前 SSH 会话。"
-    confirm "添加 $port 并暂时保留原端口？" || return 0
-    apply_ports "${ports[@]}" "$port" || return 1
-    echo "已监听 $port。请另开终端用 ssh -p $port 用户名@服务器地址 验证。"
-    echo "成功后再次选择 3，输入 $port，确认移除旧端口。"
+    if ! grep -Fxq "$port" <<< "$current" && listening "$port"; then error '端口已被占用。'; return; fi
+    echo "请先在防火墙和云安全组放行 TCP $port，保持当前连接。"
+    confirm "确认只保留 SSH 端口 $port 并移除其他监听端口？" || return 0
+    apply_ports "$port" || return 1
+    echo "SSH 当前仅监听 $port。请另开终端用 ssh -p $port 用户名@服务器地址 验证后再退出。"
 }
 
 active_swap() {
@@ -185,10 +196,11 @@ main() {
     [[ -r /etc/os-release ]] || { error '无法识别系统。'; return; }
     . /etc/os-release
     [[ $ID == debian && $VERSION_ID =~ ^(12|13)$ ]] || { error '仅支持 Debian 12 和 13。'; return; }
-    (( EUID == 0 )) || { error '请用 root 或 sudo bash debian-tools.sh 运行。'; return; }
+    (( EUID == 0 )) || { error '请使用 root 或 sudo 运行。'; return; }
     command -v flock >/dev/null || { error '请安装 util-linux。'; return; }
     exec 9>/run/debian-tools.lock || return 1
     flock -n 9 || { error '已有管理脚本在运行。'; return; }
+    install_shortcut || echo "快捷命令安装失败，仍可使用本菜单。" >&2
     if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR:-} ]]; then
         accent=$'\033[1;36m'; reset=$'\033[0m'
     fi
@@ -211,4 +223,7 @@ main() {
         if [[ -t 0 ]]; then read -r -p '  按回车返回主菜单…' _ || break; fi
     done
 }
+if (( EUID != 0 )) && [[ $0 == /usr/local/bin/j || $0 == j ]]; then
+    exec sudo /usr/local/bin/j "$@"
+fi
 main "$@"
