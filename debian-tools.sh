@@ -3,6 +3,7 @@
 set -uo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # Debian tools shortcut: j
+SCRIPT_VERSION=1.1.0
 MARK='# Managed by debian-tools'
 SWAP_DIR=/var/lib/debian-tools
 FSTAB=/etc/fstab
@@ -34,7 +35,7 @@ listening() {
 }
 
 install_shortcut() (
-    local target=/usr/local/bin/j src=$0 tmp
+    local target=/usr/local/bin/j src=${1:-$0} tmp
     [[ $src -ef $target ]] && return 0
     if [[ -L $target || -e $target ]] && ! { [[ -f $target && ! -L $target ]] && grep -Fxq '# Debian tools shortcut: j' "$target"; }; then
         error '已有其他程序占用 /usr/local/bin/j，未覆盖。'; exit 1
@@ -45,6 +46,36 @@ install_shortcut() (
     trap 'rm -f "$tmp"' EXIT
     install -m 755 -o root -g root "$src" "$tmp" && mv -fT "$tmp" "$target" || exit 1
     echo '已安装快捷命令 j。'
+)
+
+fetch_https() {
+    if command -v curl >/dev/null; then
+        curl -fsSL --proto '=https' --connect-timeout 10 --max-time 45 --retry 2 -H 'Cache-Control: no-cache' -o "$2" "$1"
+    elif command -v wget >/dev/null; then
+        wget --https-only --timeout=15 --tries=2 --no-cache -O "$2" "$1"
+    else
+        error '请先安装 curl 或 wget。'
+    fi
+}
+
+update_script() (
+    local repo=NathanXu88/linux-scripts dir sha file
+    dir=$(mktemp -d) || exit 1
+    file=$dir/debian-tools.sh
+    trap 'rm -f "$dir/main" "$file"; rmdir "$dir"' EXIT
+    echo '正在查询 GitHub 最新版本…'
+    fetch_https "https://api.github.com/repos/$repo/commits/main?ts=$(date +%s)" "$dir/main" || exit 1
+    sha=$(sed -nE 's/^[[:space:]]*\{?[[:space:]]*"sha"[[:space:]]*:[[:space:]]*"([0-9a-f]{40})".*/\1/p' "$dir/main" | sed -n '1p')
+    [[ $sha =~ ^[0-9a-f]{40}$ ]] || { error '无法识别 GitHub 提交，保留原版。'; exit 1; }
+    fetch_https "https://raw.githubusercontent.com/$repo/$sha/debian-tools.sh" "$file" || exit 1
+    grep -Fxq '# Debian tools shortcut: j' "$file" && grep -Fxq 'main "$@"' "$file" && bash -n "$file" || {
+        error '下载文件未通过检查，保留原版。'; exit 1
+    }
+    if cmp -s "$file" /usr/local/bin/j; then
+        echo "已是最新版本（${sha:0:7}）。"
+        exit 10
+    fi
+    install_shortcut "$file" || exit 1
 )
 
 # 只统计主 SSH 服务的监听端口，不把会话转发端口算进去。
@@ -300,10 +331,10 @@ main() {
     fi
     while :; do
         if [[ -t 0 && -t 1 && ${TERM:-dumb} != dumb ]]; then printf '\033[2J\033[H'; fi
-        printf '%s  Debian %s  /  主机管理%s\n' "$accent" "$VERSION_ID" "$reset"
+        printf '%s  Debian %s  /  主机管理  v%s%s\n' "$accent" "$VERSION_ID" "$SCRIPT_VERSION" "$reset"
         printf '  %s  ·  %s\n' "$(hostname)" "$(date '+%F %R %Z')"
         printf '  ──────────────────────────────\n'
-        printf '  [1]  查看本机信息\n  [2]  更新系统软件包\n  [3]  设置北京时间（UTC+8）\n  [4]  修改 SSH 端口\n  [5]  调整虚拟内存（Swap）\n  [6]  修改 root 密码\n  [7]  BBR + FQ 网络设置\n\n  [0]  退出\n\n'
+        printf '  [1]  查看本机信息\n  [2]  更新系统软件包\n  [3]  设置北京时间（UTC+8）\n  [4]  修改 SSH 端口\n  [5]  调整虚拟内存（Swap）\n  [6]  修改 root 密码\n  [7]  BBR + FQ 网络设置\n  [8]  更新脚本\n\n  [0]  退出\n\n'
         read -r -p '  请输入编号 › ' choice || break
         case $choice in
             1|i|I|info) show_info;;
@@ -313,8 +344,13 @@ main() {
             5) swap_menu;;
             6) passwd root;;
             7) bbr_menu;;
+            8) if update_script; then
+                   exec /usr/local/bin/j 9>&-
+               elif (( $? != 10 )); then
+                   error '更新失败，请检查网络和 GitHub 访问权限。'
+               fi;;
             0) break;;
-            *) error '请输入 0 至 7。';;
+            *) error '请输入 0 至 8。';;
         esac || echo '操作未完成，请检查上方提示。' >&2
         if [[ -t 0 ]]; then read -r -p '  按回车返回主菜单…' _ || break; fi
     done
