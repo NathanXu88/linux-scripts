@@ -191,11 +191,105 @@ swap_menu() {
     resize_swap "$size"
 }
 
+network_status() {
+    local cc queue
+    cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) || cc=未知
+    queue=$(sysctl -n net.core.default_qdisc 2>/dev/null) || queue=未知
+    printf '  TCP 拥塞控制  %s\n  默认队列      %s\n' "$cc" "$queue"
+    if command -v tc >/dev/null; then
+        tc qdisc show | awk '$1=="qdisc" && $4=="dev" && $5!="lo" && $2!="ingress" && $2!="clsact" {
+            key=$5 "  " $2; if (!seen[key]++) print "  实际队列      " key
+        }'
+    else
+        echo '  查看实际队列需要 iproute2。'
+    fi
+}
+
+show_info() {
+    local model freq virt a b
+    model=$(awk -F ': ' '/^(model name|Hardware)[[:space:]]*:/{print $2;exit}' /proc/cpuinfo)
+    freq=$(awk -F ': ' '/^cpu MHz/{printf "%.0f MHz",$2;exit}' /proc/cpuinfo)
+    virt=$(systemd-detect-virt 2>/dev/null)
+    printf '\n%s  系统概况%s\n' "$accent" "$reset"
+    printf '  主机名称      %s\n  系统版本      %s\n  内核版本      %s\n' "$(hostname)" "$PRETTY_NAME" "$(uname -r)"
+    printf '  虚拟化        %s\n  本机时间      %s\n' "${virt:-未知}" "$(date '+%F %T %Z %:z')"
+    awk '{printf "  运行时间      %d 天 %d 小时 %d 分\n",$1/86400,$1/3600%24,$1/60%60}' /proc/uptime
+    printf '\n%s  硬件与资源%s\n' "$accent" "$reset"
+    printf '  CPU 型号      %s\n  架构与线程    %s · %s 逻辑 CPU · %s\n' "${model:-未知}" "$(uname -m)" "$(nproc)" "${freq:-频率未知}"
+    read -r a < /proc/stat
+    sleep 0.5
+    read -r b < /proc/stat
+    printf '%s\n%s\n' "$a" "$b" | awk '{for(i=2;i<=9;i++) t[NR]+=$i; idle[NR]=$5+$6} END{
+        dt=t[2]-t[1]; if(dt>0) printf "  CPU 占用      %.1f%%\n",100*(1-(idle[2]-idle[1])/dt)}'
+    awk '{print "  负载 1/5/15   " $1 "  " $2 "  " $3}' /proc/loadavg
+    LC_ALL=C free -h | awk '/^Mem:/{print "  内存 已用/总  "$3" / "$2} /^Swap:/{print "  Swap 已用/总  "$3" / "$2}'
+    df -hP / | awk 'NR==2{print "  根分区        "$3" / "$2" ("$5")"}'
+    printf '\n%s  网络与连接%s\n' "$accent" "$reset"
+    if command -v ip >/dev/null; then
+        ip -o addr show scope global | awk '{print "  " $2 "  " $4}'
+    fi
+    awk '/^nameserver[[:space:]]/{print "  DNS           "$2}' /etc/resolv.conf
+    if command -v ss >/dev/null; then
+        printf '  TCP 已建立    %s\n  UDP 套接字    %s\n' "$(ss -Htn state established | wc -l)" "$(ss -Haun | wc -l)"
+    fi
+    awk 'NR>2 && $1!="lo:" {printf "  %-12s  收 %.2f GiB  发 %.2f GiB\n",$1,$2/1073741824,$10/1073741824}' /proc/net/dev
+    network_status
+}
+
+enable_bbr() (
+    local key_cc=net.ipv4.tcp_congestion_control key_q=net.core.default_qdisc
+    local conf=/etc/sysctl.d/99-zz-debian-tools-bbr.conf old_cc old_q tmp committed=0
+    old_cc=$(sysctl -n "$key_cc") && old_q=$(sysctl -n "$key_q") || { error '当前内核或容器无法访问网络参数。'; exit 1; }
+    if [[ -L $conf || ( -e $conf && $(head -n1 "$conf") != "$MARK" ) ]]; then
+        error "已有其他配置文件 $conf，未覆盖。"; exit 1
+    fi
+    echo '将把新 TCP 连接的默认拥塞控制设为 BBR，默认队列设为 FQ，并写入开机配置。'
+    confirm '确认启用 BBR + FQ？' || exit 0
+    if command -v modprobe >/dev/null; then
+        modprobe tcp_bbr 2>/dev/null || :
+        modprobe sch_fq 2>/dev/null || :
+    fi
+    if ! sysctl -n net.ipv4.tcp_available_congestion_control | grep -w bbr >/dev/null; then
+        error '当前内核未提供 BBR，请检查 tcp_bbr 模块或宿主机限制。'; exit 1
+    fi
+    tmp=$(mktemp /etc/sysctl.d/.debian-tools.XXXXXX) || exit 1
+    cleanup_bbr() {
+        if (( ! committed )); then
+            sysctl -q -w "$key_cc=$old_cc" "$key_q=$old_q" || echo '恢复失败，请检查 sysctl 权限。' >&2
+        fi
+        rm -f "$tmp"
+    }
+    trap cleanup_bbr EXIT
+    trap 'exit 1' INT TERM HUP
+    printf '%s\n%s = fq\n%s = bbr\n' "$MARK" "$key_q" "$key_cc" > "$tmp" || exit 1
+    chmod 644 "$tmp" || exit 1
+    sysctl -q -w "$key_q=fq" && sysctl -q -w "$key_cc=bbr" || exit 1
+    [[ $(sysctl -n "$key_q") == fq && $(sysctl -n "$key_cc") == bbr ]] || { error '参数校验失败。'; exit 1; }
+    mv -fT "$tmp" "$conf" || exit 1
+    committed=1
+    echo "默认参数已验证，已保存至 $conf"
+    network_status
+    echo '已有网卡可能仍用旧队列。可择时重启后用 j info 复查，多队列网卡请查看 mq 下的队列。'
+)
+
+bbr_menu() {
+    local reply
+    network_status
+    printf '\n  [1]  启用 BBR + FQ\n  [0]  返回\n'
+    read -r -p '  请选择 › ' reply || return 1
+    case $reply in
+        1) enable_bbr;;
+        0|'') return 0;;
+        *) error '无效选项。';;
+    esac
+}
+
 main() {
     local ID='' VERSION_ID='' choice accent='' reset=''
     [[ -r /etc/os-release ]] || { error '无法识别系统。'; return; }
     . /etc/os-release
     [[ $ID == debian && $VERSION_ID =~ ^(12|13)$ ]] || { error '仅支持 Debian 12 和 13。'; return; }
+    if [[ ${1:-} == info ]]; then show_info; return; fi
     (( EUID == 0 )) || { error '请使用 root 或 sudo 运行。'; return; }
     command -v flock >/dev/null || { error '请安装 util-linux。'; return; }
     exec 9>/run/debian-tools.lock || return 1
@@ -209,21 +303,23 @@ main() {
         printf '%s  Debian %s  /  主机管理%s\n' "$accent" "$VERSION_ID" "$reset"
         printf '  %s  ·  %s\n' "$(hostname)" "$(date '+%F %R %Z')"
         printf '  ──────────────────────────────\n'
-        printf '  [1]  更新系统软件包\n  [2]  设置北京时间（UTC+8）\n  [3]  修改 SSH 端口\n  [4]  调整虚拟内存（Swap）\n  [5]  修改 root 密码\n\n  [0]  退出\n\n'
+        printf '  [i]  查看本机信息\n\n  [1]  更新系统软件包\n  [2]  设置北京时间（UTC+8）\n  [3]  修改 SSH 端口\n  [4]  调整虚拟内存（Swap）\n  [5]  修改 root 密码\n  [6]  BBR + FQ 网络设置\n\n  [0]  退出\n\n'
         read -r -p '  请输入编号 › ' choice || break
         case $choice in
+            i|I|info) show_info;;
             1) update_system;;
             2) set_zone;;
             3) change_ssh;;
             4) swap_menu;;
             5) passwd root;;
+            6) bbr_menu;;
             0) break;;
-            *) error '请输入 0 至 5。';;
+            *) error '请输入 i 或 0 至 6。';;
         esac || echo '操作未完成，请检查上方提示。' >&2
         if [[ -t 0 ]]; then read -r -p '  按回车返回主菜单…' _ || break; fi
     done
 }
-if (( EUID != 0 )) && [[ $0 == /usr/local/bin/j || $0 == j ]]; then
+if (( EUID != 0 )) && [[ ${1:-} != info && ( $0 == /usr/local/bin/j || $0 == j ) ]]; then
     exec sudo /usr/local/bin/j "$@"
 fi
 main "$@"
