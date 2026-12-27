@@ -303,18 +303,18 @@ main() {
         printf '%s  Debian %s  /  主机管理%s\n' "$accent" "$VERSION_ID" "$reset"
         printf '  %s  ·  %s\n' "$(hostname)" "$(date '+%F %R %Z')"
         printf '  ──────────────────────────────\n'
-        printf '  [i]  查看本机信息\n\n  [1]  更新系统软件包\n  [2]  设置北京时间（UTC+8）\n  [3]  修改 SSH 端口\n  [4]  调整虚拟内存（Swap）\n  [5]  修改 root 密码\n  [6]  BBR + FQ 网络设置\n\n  [0]  退出\n\n'
+        printf '  [1]  查看本机信息\n  [2]  更新系统软件包\n  [3]  设置北京时间（UTC+8）\n  [4]  修改 SSH 端口\n  [5]  调整虚拟内存（Swap）\n  [6]  修改 root 密码\n  [7]  BBR + FQ 网络设置\n\n  [0]  退出\n\n'
         read -r -p '  请输入编号 › ' choice || break
         case $choice in
-            i|I|info) show_info;;
-            1) update_system;;
-            2) set_zone;;
-            3) change_ssh;;
-            4) swap_menu;;
-            5) passwd root;;
-            6) bbr_menu;;
+            1|i|I|info) show_info;;
+            2) update_system;;
+            3) set_zone;;
+            4) change_ssh;;
+            5) swap_menu;;
+            6) passwd root;;
+            7) bbr_menu;;
             0) break;;
-            *) error '请输入 i 或 0 至 6。';;
+            *) error '请输入 0 至 7。';;
         esac || echo '操作未完成，请检查上方提示。' >&2
         if [[ -t 0 ]]; then read -r -p '  按回车返回主菜单…' _ || break; fi
     done
